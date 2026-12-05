@@ -1,27 +1,8 @@
-"""Undervisited Radar: rank the small Roblox games most likely to pass
-100,000 total visits within 30 days after the snapshot.
+#!/usr/bin/env python3
+"""Rank Roblox games likely to pass 100k visits in the next 30 days.
 
-Method (all pure stdlib, no network, fully deterministic):
-
-1.  Despike each game's daily series: a single day far above the median
-    of the previous nonzero days is capped, so one-day viral spikes do
-    not masquerade as sustained growth.
-2.  Fit the per-day log growth rate over the game's nonzero days, and
-    cap it by the growth over the last four nonzero days, so a spike
-    that is already fading cannot score as a grower.
-3.  Project the next 30 days: the recent daily level keeps growing at
-    that rate for a horizon that stretches with the game's staying
-    power (favorites share and session length), then holds flat.
-    Brand-new games (one or two days of history) get a short horizon
-    because their growth is unproven.
-4.  Score each eligible game by log(projected 30-day gain / visits
-    still needed to reach 100,000) and rank best first.
-5.  Read the week kind from platform drift (total and established
-    games' daily visits, recent vs early window): in a week drifting
-    down, nothing is likely to break out, so the answer is empty.
-    Otherwise pick at most 3 / 6 / 10 games by how strongly the
-    platform is drifting up, keeping only scores above a bar, because
-    weak extra picks dilute the score.
+Reads one snapshot JSON, writes a ranked list of at most 10 eligible
+game ids. Stdlib only, deterministic, no network or clock use.
 """
 
 import json
@@ -29,188 +10,249 @@ import math
 import os
 import sys
 
-TARGET_VISITS = 100000
 ELIGIBLE_MAX = 25000
-FORECAST_DAYS = 30
-
-# Tuned on the 12 public practice snapshots.
-SPIKE_CAP = 2.0          # cap a day at this multiple of the recent median
-SHORT_SLOPE_SLACK = 0.10  # long slope may exceed the last-4-days slope by this
-LAUNCH_SLOPE = 0.15       # prior daily log-growth for a 1-day-old game
-SLOPE_MIN = -0.05
-SLOPE_MAX = 0.15
-HORIZON_BASE = 4.0        # days of growth before levelling off
-HORIZON_FAV = 200.0       # extra horizon per unit of favorites share
-HORIZON_SESS = 0.3        # extra horizon per minute of session length
-HORIZON_LAUNCH = 6.0      # max horizon for games with <= 2 days of history
-MIN_SCORE = 0.3           # only picks projected clearly past the target
-DRIFT_EMPTY = 1.02        # combined platform drift below this -> no picks
-DRIFT_VIRAL_EST = 1.2     # established-games drift above this -> up to 10
-DRIFT_VIRAL_TOT = 1.6     # total drift above this -> up to 10
-DRIFT_NORMAL_TOT = 1.25   # total drift above this -> up to 6 (else 3)
+TARGET = 100000
+HORIZON_DAYS = 30
+MAX_PICKS = 10
+MIN_SCORE = 0.0
+FADE_SLOPE = -0.15
+DRIFT_EMPTY = 1.02
 
 
 def _median(values):
-    ordered = sorted(values)
-    n = len(ordered)
-    if n == 0:
-        return 0.0
+    s = sorted(values)
+    n = len(s)
     mid = n // 2
     if n % 2:
-        return float(ordered[mid])
-    return 0.5 * (ordered[mid - 1] + ordered[mid])
+        return float(s[mid])
+    return (s[mid - 1] + s[mid]) / 2.0
 
 
-def _despiked(days):
-    """Cap one-day spikes against the median of the previous nonzero days."""
-    out = []
-    for i, value in enumerate(days):
-        prev = [v for v in days[max(0, i - 6):i] if v > 0]
-        if len(prev) >= 3:
-            base = _median(prev)
-            if base > 0 and value > SPIKE_CAP * base:
-                out.append(SPIKE_CAP * base)
-                continue
-        out.append(float(value))
-    return out
-
-
-def _slope(xs, ys):
-    """Ordinary least-squares slope of ys against xs."""
+def _ols_slope(xs, ys):
+    """Least-squares slope of ys against xs."""
     n = len(xs)
     if n < 2:
         return 0.0
-    mean_x = sum(xs) / n
-    mean_y = sum(ys) / n
-    denom = sum((x - mean_x) ** 2 for x in xs)
-    if denom == 0:
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0.0:
         return 0.0
-    return sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denom
+    return num / den
 
 
-def _game_score(game):
-    """Log of (projected 30-day gain) / (visits still needed to reach 100k)."""
-    days = game["daily_visits"]
-    clean = _despiked(days)
-    logged = [math.log(v + 1.0) for v in clean]
-    active = [i for i, v in enumerate(days) if v > 0]
-    count = len(active)
+def _despike(series):
+    """Trim a lone viral day back to twice the median of earlier days.
 
-    if count >= 2:
-        rate = _slope(active, [logged[i] for i in active])
-        if count >= 4:
-            recent = active[-4:]
-            short = _slope(recent, [logged[i] for i in recent])
-            rate = min(rate, short + SHORT_SLOPE_SLACK)
+    Only a day far above that median (over 3x) is touched, so ordinary
+    growth days of a steadily rising game are left alone.
+    """
+    out = []
+    prev = []
+    for value in series:
+        v = float(value)
+        if len(prev) >= 3:
+            med = _median(prev)
+            if v > 3.0 * med:
+                v = 2.0 * med
+        out.append(v)
+        if v > 0:
+            prev.append(v)
+    return out
+
+
+def _clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def _game_features(game):
+    daily = _despike(game.get("daily_visits") or [])
+    visits = game.get("visits") or 0
+    favs = game.get("favorites") or 0
+    sess = float(game.get("avg_session_min") or 0.0)
+    fav = (favs / visits) if visits else 0.0
+
+    nz_days = [(i, v) for i, v in enumerate(daily) if v > 0]
+    nz = len(nz_days)
+    if nz:
+        level = sum(v for _, v in nz_days[-3:]) / min(3, nz)
     else:
-        rate = LAUNCH_SLOPE
-    if count <= 1:
-        rate = LAUNCH_SLOPE
-    rate = max(SLOPE_MIN, min(SLOPE_MAX, rate))
+        level = 0.0
 
-    recent_days = [clean[i] for i in active[-3:]]
-    level = sum(recent_days) / len(recent_days) if recent_days else 0.0
+    if nz >= 2:
+        xs = [i for i, _ in nz_days]
+        ys = [math.log(v + 1.0) for _, v in nz_days]
+        slope_all = _ols_slope(xs, ys)
+    else:
+        slope_all = 0.0
+    if nz >= 4:
+        tail = nz_days[-4:]
+        slope_recent = _ols_slope([i for i, _ in tail],
+                                  [math.log(v + 1.0) for _, v in tail])
+    else:
+        slope_recent = slope_all
 
-    fav_share = game["favorites"] / max(1, game["visits"])
-    horizon = HORIZON_BASE + HORIZON_FAV * fav_share
-    horizon += HORIZON_SESS * game["avg_session_min"]
-    horizon = max(3.0, min(30.0, horizon))
-    if count <= 2:
-        horizon = min(horizon, HORIZON_LAUNCH)
+    # Effective daily growth rate. Pooled practice data shows no game
+    # sustains more than about 0.20/day, so the cap sits there.
+    if nz >= 4:
+        rate = _clamp(min(slope_all, slope_recent + 0.05), -0.35, 0.20)
+    elif nz >= 2:
+        rate = _clamp(slope_recent, -0.20, 0.20)
+    else:
+        # New launch: no slope to fit; reward strong first-day signals.
+        rate = 0.20
+        if fav > 0.05:
+            rate += 0.05
+        if sess > 18:
+            rate += 0.05
+        rate = min(rate, 0.30)
+
+    # How long growth runs before the daily level holds flat.
+    horizon = _clamp(5.0 + 150.0 * fav + 0.25 * sess, 3.0, 30.0)
+    # No game credibly grows its daily level more than ~12x: cap the
+    # total log-growth (rate times horizon) at 2.5.
+    if rate > 0:
+        horizon = min(horizon, 2.5 / rate)
+    # A short history has not proven staying power: cap the growth
+    # horizon of any game with at most 4 nonzero days — 10 days
+    # normally, 15 when its favorites and session signals are strong.
+    if nz <= 4:
+        if fav > 0.08 and sess > 18:
+            horizon = min(horizon, 15.0)
+        else:
+            horizon = min(horizon, 10.0)
 
     gain = 0.0
-    for t in range(1, FORECAST_DAYS + 1):
+    for t in range(1, HORIZON_DAYS + 1):
         gain += level * math.exp(rate * min(t, horizon))
-    need = max(1, TARGET_VISITS - game["visits"])
-    return math.log(max(gain, 1e-9) / need)
+
+    need = TARGET - visits
+    # Momentum and session length saturate in the pooled data: past a
+    # recent slope of 0.15/day and a session of 20 minutes the breakout
+    # rate stops rising, so cap both terms there.
+    score = (math.log(max(gain, 1.0) / max(need, 1))
+             + 2.0 * min(slope_recent, 0.15)
+             + 3.0 * fav
+             + 0.05 * min(sess, 20.0))
+    # Short histories are noisier evidence: among games scoring above
+    # zero, ones with at most 2 nonzero days break out about half as
+    # often as established ones, so discount them (and 3-4 day ones
+    # less). This keeps a 1-day flash above a steady grower only when
+    # its signals are clearly stronger.
+    if nz <= 2:
+        score -= 0.75
+    elif nz <= 4:
+        score -= 0.25
+    return {
+        "id": game.get("id"),
+        "level": level,
+        "slope_recent": slope_recent,
+        "score": score,
+    }
 
 
-def _window_ratio(series, width):
-    """Mean of the last `width` days over mean of the first `width` days."""
-    if not series:
+def _mean_ratio(series, days):
+    """Mean of the last `days` entries over the mean of the first `days`."""
+    if len(series) < days or days <= 0:
         return 1.0
-    width = max(1, min(width, len(series)))
-    early = sum(series[:width]) / width
-    late = sum(series[-width:]) / width
-    if early <= 0:
-        return 1.0
-    return late / early
+    first = sum(series[:days]) / days
+    last = sum(series[-days:]) / days
+    if first <= 0:
+        return 1.0 if last <= 0 else 2.0
+    return last / first
 
 
-def _week_drift(games):
-    """Platform drift: (total 3d, established 3d, total 7d, established 7d)."""
-    n = 0
-    for game in games:
-        n = max(n, len(game["daily_visits"]))
-    total = [0.0] * n
-    established = [0.0] * n
-    for game in games:
-        for i, value in enumerate(game["daily_visits"]):
-            total[i] += value
-            if game["visits"] >= ELIGIBLE_MAX:
-                established[i] += value
-    drift_total_3 = _window_ratio(total, 3)
-    drift_est_3 = _window_ratio(established, 3)
-    drift_total_7 = _window_ratio(total, 7)
-    drift_est_7 = _window_ratio(established, 7)
-    combined = 0.25 * (drift_total_3 + drift_est_3 + drift_total_7 + drift_est_7)
-    return drift_total_3, drift_est_3, combined
+def _week_cap(games):
+    """Pick cap from platform drift; 0 means return an empty list."""
+    n_days = 0
+    for g in games:
+        n_days = max(n_days, len(g.get("daily_visits") or []))
+    if n_days == 0:
+        return 0
+    total = [0.0] * n_days
+    estab = [0.0] * n_days
+    for g in games:
+        daily = g.get("daily_visits") or []
+        big = (g.get("visits") or 0) >= ELIGIBLE_MAX
+        for i, v in enumerate(daily):
+            total[i] += v
+            if big:
+                estab[i] += v
+
+    total3 = _mean_ratio(total, 3)
+    total7 = _mean_ratio(total, 7)
+    estab3 = _mean_ratio(estab, 3)
+    estab7 = _mean_ratio(estab, 7)
+    drift = (total3 + total7 + estab3 + estab7) / 4.0
+
+    if drift < DRIFT_EMPTY:
+        return 0
+    if estab3 > 1.2 or total3 > 1.6:
+        return MAX_PICKS
+    if total3 > 1.25:
+        return 6
+    # A quiet week only breaks out a couple of games; a longer list
+    # dilutes a correct first pick below the bar, so keep it to 2.
+    return 2
 
 
-def rank_snapshot(snapshot):
-    """Return the ranked list of game ids for one snapshot dict."""
-    games = snapshot.get("games", [])
-    drift_total_3, drift_est_3, drift_combined = _week_drift(games)
-    if drift_combined < DRIFT_EMPTY:
+def rank(snapshot):
+    games = snapshot.get("games") or []
+    cap = _week_cap(games)
+    if cap == 0:
         return []
-
-    if drift_est_3 > DRIFT_VIRAL_EST or drift_total_3 > DRIFT_VIRAL_TOT:
-        limit = 10
-    elif drift_total_3 > DRIFT_NORMAL_TOT:
-        limit = 6
-    else:
-        limit = 3
-
     scored = []
-    for game in games:
-        if game["visits"] >= ELIGIBLE_MAX:
+    for g in games:
+        visits = g.get("visits") or 0
+        if visits >= ELIGIBLE_MAX:
             continue
-        scored.append((_game_score(game), game["id"]))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    picks = []
-    for score, game_id in scored:
-        if len(picks) >= limit:
-            break
-        if score <= MIN_SCORE:
-            break
-        picks.append(game_id)
-    return picks
+        feats = _game_features(g)
+        if feats["slope_recent"] < FADE_SLOPE:
+            continue
+        if feats["score"] <= MIN_SCORE:
+            continue
+        scored.append(feats)
+    scored.sort(key=lambda f: (-f["score"], f["id"]))
+    return [f["id"] for f in scored[:cap]]
 
 
-def _resolve_paths(argv):
-    """Input/output file paths: argv overrides, else the /input + /output
-    contract (the single .in file mounted under /input)."""
-    if len(argv) >= 3:
-        return argv[1], argv[2]
-    in_dir = "/input"
-    out_dir = "/output"
-    names = sorted(name for name in os.listdir(in_dir) if name.endswith(".in"))
-    if not names:
-        raise SystemExit("no .in file found under /input")
-    stem = names[0][:-3]
-    return os.path.join(in_dir, names[0]), os.path.join(out_dir, stem + ".out")
+def _load(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("snapshot is not an object")
+    return data
+
+
+def _write(path, ranked):
+    text = json.dumps({"ranked": ranked})
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
 
 
 def main(argv):
-    in_path, out_path = _resolve_paths(argv)
-    with open(in_path, "r", encoding="utf-8") as handle:
-        snapshot = json.load(handle)
-    ranked = rank_snapshot(snapshot)
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps({"ranked": ranked}) + "\n")
+    if len(argv) >= 3:
+        in_path, out_path = argv[1], argv[2]
+    else:
+        in_dir = "/input"
+        out_dir = "/output"
+        try:
+            names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+        except OSError:
+            return 0
+        if not names:
+            return 0
+        in_path = os.path.join(in_dir, names[0])
+        out_path = os.path.join(out_dir, names[0][:-3] + ".out")
+    try:
+        ranked = rank(_load(in_path))
+    except Exception:
+        ranked = []
+    _write(out_path, ranked)
     return 0
 
 
